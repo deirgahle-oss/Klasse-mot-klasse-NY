@@ -1,4 +1,5 @@
-import { getUser } from '@netlify/identity';
+import type { Context } from '@netlify/functions';
+import { confirmedOrganizerId } from '../../lib/organizer-auth.mjs';
 import { readGameRequest } from '../../lib/game-request.mjs';
 import { eq, and, sql } from 'drizzle-orm';
 import { randomUUID, createHash, randomBytes } from 'node:crypto';
@@ -19,14 +20,13 @@ function question(b:any,id= randomUUID()) {
  if(q.image&&!/^\/api\/media\/[a-f0-9-]+\.(jpg|png|webp)$/.test(q.image)) fail('Ugyldig bilde.');
  return q;
 }
-export default async (req:Request) => {
+export default async (req:Request, context:Context) => {
  try {
   if(req.method!=='POST') return new Response('Method not allowed',{status:405});
   const b=await readGameRequest(req); const op=b.op;
   const adminView=op==='state'&&b.view==='admin';
   const organizer=op!=='join'&&op!=='answer'&&(op!=='state'||adminView);
-  const user=organizer?await getUser():null;
-  const owner=user?.confirmedAt?user.id:null;
+  const owner=organizer?await confirmedOrganizerId(context):null;
   if(organizer&&!owner) fail('Logg inn med en bekreftet e-postadresse.',401);
   const db=database();
   const reply=(data:any)=>Response.json(data,{headers:{'Cache-Control':'no-store'}});
