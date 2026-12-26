@@ -1,5 +1,5 @@
 import './style.css';
-import { getUser, handleAuthCallback, login, logout, signup } from '@netlify/identity';
+import { getUser, handleAuthCallback, login, logout, requestPasswordRecovery, signup, updateUser } from '@netlify/identity';
 import QRCode from 'qrcode';
 import { CLASSES, format, phase } from './lib/rules.mjs';
 const $=s=>document.querySelector(s), app=$('#app');
@@ -19,7 +19,10 @@ function loginPage(message=''){
  <label>Passord<input name="password" type="password" autocomplete="current-password" required></label>
  <p id="loginStatus" role="status">${E(message)}</p>
  <div class="row"><button class="accent" value="login">Logg inn</button><button class="secondary" value="signup">Opprett konto</button></div>
- </form></section></main>`;
+ </form>
+ <p><button type="button" class="secondary" id="forgotPassword">Glemt passord?</button></p>
+ </section></main>`;
+ $('#forgotPassword').onclick=()=>forgotPasswordPage($('#organizerLogin').elements.email.value);
  $('#organizerLogin').onsubmit=async e=>{
   e.preventDefault();
   const form=e.currentTarget, fields=new FormData(form);
@@ -36,6 +39,59 @@ function loginPage(message=''){
    }
   }catch(error){status.textContent=error.message;}
   finally{buttons.forEach(button=>button.disabled=false);}
+ };
+}
+function forgotPasswordPage(email=''){
+ title('Glemt passord');
+ app.innerHTML=header()+`<main class="layout"><section class="card login-card">
+ <h1>Glemt passord?</h1>
+ <form id="passwordRecovery">
+ <label>E-post<input name="email" type="email" autocomplete="email" value="${E(email)}" required></label>
+ <p role="status"></p>
+ <button class="accent">Send tilbakestillingslenke</button>
+ </form>
+ <p><a href="/admin.html">Tilbake til innlogging</a></p>
+ </section></main>`;
+ $('#passwordRecovery').onsubmit=async event=>{
+  event.preventDefault();
+  const form=event.currentTarget, button=event.submitter, status=form.querySelector('[role="status"]');
+  const sent='Hvis e-postadressen er registrert, får du en lenke for å velge nytt passord.';
+  button.disabled=true;
+  try{
+   await requestPasswordRecovery(form.elements.email.value.trim());
+   status.textContent=sent;
+  }catch(error){
+   status.textContent=[400, 404, 422, 429].includes(error.status)?sent:'Kunne ikke sende lenken. Prøv igjen om litt.';
+  }finally{button.disabled=false;}
+ };
+}
+function resetPasswordPage(){
+ title('Velg nytt passord');
+ app.innerHTML=header()+`<main class="layout"><section class="card login-card">
+ <h1>Velg nytt passord</h1>
+ <form id="passwordReset">
+ <label>Nytt passord<input name="password" type="password" autocomplete="new-password" required></label>
+ <label>Gjenta nytt passord<input name="repeatPassword" type="password" autocomplete="new-password" required></label>
+ <p role="status"></p>
+ <button class="accent">Lagre nytt passord</button>
+ </form></section></main>`;
+ $('#passwordReset').onsubmit=async event=>{
+  event.preventDefault();
+  const form=event.currentTarget, button=event.submitter, status=form.querySelector('[role="status"]');
+  const password=form.elements.password.value;
+  if(password!==form.elements.repeatPassword.value){
+   status.textContent='Passordene er ulike.';
+   form.elements.repeatPassword.focus();
+   return;
+  }
+  button.disabled=true;
+  try{
+   await updateUser({password});
+   location.replace('/admin.html');
+  }catch(error){
+   status.textContent=error.status===401?'Økten er utløpt. Gå tilbake til innloggingen og be om en ny lenke.':error.message;
+   button.disabled=false;
+  }
  };
 }
 app.addEventListener('click',async event=>{
@@ -171,13 +227,17 @@ async function poll(force=false){if(accessDenied||(mode==='admin'&&!organizer))r
 setInterval(()=>{if(!data?.game.state)return;const ph=stagePhase(),s=data.game.state;const remaining=Math.max(0,Math.ceil((s.deadline-Date.now()-offset)/1000));for(const el of document.querySelectorAll('#countdown,#adminCountdown'))el.textContent=String(remaining);if(mode==='screen'&&ph==='locked')syncAudio();if((ph!==lastRenderedPhase&&mode!=='admin'&&data.player)||(mode==='screen'&&ph!==lastRenderedPhase)){if(mode==='screen')screenPage();else if(data.player)studentPage();}if(mode==='admin'&&s.phase==='countdown'&&ph==='locked'&&$('#adminCountdown')&&!$('#adminCountdown').hidden){$('#controls').innerHTML=controlHtml(data.game);bindControls();}},100);
 window.addEventListener('online',()=>{if(id)poll(true);flushAnswers();});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&id)poll(true);});
-async function start(){try{if(mode!=='screen'&&(mode==='admin'||location.hash.includes('confirmation_token='))){
+async function start(){try{
+ const recovery=new URLSearchParams(location.hash.slice(1)).has('recovery_token');
+ if(recovery&&mode!=='admin'){location.replace('/admin.html'+location.hash);return;}
+ if(mode!=='screen'&&(mode==='admin'||location.hash.includes('confirmation_token='))){
  const confirmation=location.hash.includes('confirmation_token=');
  let callback;
  try{callback=await handleAuthCallback();}catch(error){
   if(confirmation&&mode==='student'){location.replace('/admin.html?confirmationFailed=1');return;}
-  loginPage(error.message);return;
+  loginPage(recovery?'Tilbakestillingslenken kunne ikke brukes. Velg «Glemt passord?» for å få en ny.':error.message);return;
  }
+ if(callback?.type==='recovery'){resetPasswordPage();return;}
  if(callback?.type==='confirmation'&&mode==='student'){location.replace('/admin.html');return;}
  if(mode==='admin'){
   organizer=await getUser();
@@ -185,5 +245,7 @@ async function start(){try{if(mode!=='screen'&&(mode==='admin'||location.hash.in
   accessDenied=false;
  }
  }
- if(mode==='student')await studentHome();else await initializeAdmin();}catch(e){connected=false;app.innerHTML=header()+`<main class="layout"><h1>Kunne ikke åpne siden</h1><p>${E(e.message)}</p><button id="retry">Prøv igjen</button></main>`;$('#retry').onclick=()=>start();}}
+ if(mode==='student')await studentHome();else await initializeAdmin();}catch(e){
+ if(mode==='admin'&&e.status===401){organizer=null;loginPage(e.message);return;}
+ connected=false;app.innerHTML=header()+`<main class="layout"><h1>Kunne ikke åpne siden</h1><p>${E(e.message)}</p><button id="retry">Prøv igjen</button></main>`;$('#retry').onclick=()=>start();}}
 start();
