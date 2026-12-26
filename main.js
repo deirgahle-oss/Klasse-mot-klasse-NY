@@ -95,8 +95,20 @@ function resetPasswordPage(){
  };
 }
 app.addEventListener('click',async event=>{
- if(event.target.id!=='organizerLogout')return;
- try{await logout();location.href='/admin.html';}catch(error){notify(error.message,true);}
+ const button=event.target.closest('#organizerLogout');
+ if(!button||button.disabled)return;
+ button.disabled=true;
+ button.textContent='Logger ut …';
+ try{
+  await logout();
+  organizer=null;
+  clearTimeout(pollTimer);
+  location.replace('/admin.html');
+ }catch{
+  button.disabled=false;
+  button.textContent='Logg ut';
+  notify('Kunne ikke logge ut. Prøv igjen.',true);
+ }
 });
 function readSession(){try{return JSON.parse(localStorage.getItem(`kmk:${id}`)||'null');}catch{return null;}}
 function escape(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
