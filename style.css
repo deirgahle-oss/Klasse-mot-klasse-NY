@@ -100,3 +100,14 @@
  .view-student .stage:has(.score-big) .stage-image{max-height:48px;margin:4px 0}
  .view-student .stage:has(.score-big) h1{font-size:22px}
 }
+
+.question-thumbnail {
+  width: 3cm;
+  height: 3cm;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+#imagePreview[hidden] {
+  display: none;
+}

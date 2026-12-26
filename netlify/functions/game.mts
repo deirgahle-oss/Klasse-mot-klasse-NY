@@ -1,3 +1,4 @@
+import { getUser } from '@netlify/identity';
 import { readGameRequest } from '../../lib/game-request.mjs';
 import { eq, and, sql } from 'drizzle-orm';
 import { randomUUID, createHash, randomBytes } from 'node:crypto';
@@ -21,14 +22,20 @@ function question(b:any,id= randomUUID()) {
 export default async (req:Request) => {
  try {
   if(req.method!=='POST') return new Response('Method not allowed',{status:405});
-  const b=await readGameRequest(req); const op=b.op; const db=database();
+  const b=await readGameRequest(req); const op=b.op;
+  const adminView=op==='state'&&b.view==='admin';
+  const organizer=op!=='join'&&op!=='answer'&&(op!=='state'||adminView);
+  const user=organizer?await getUser():null;
+  const owner=user?.confirmedAt?user.id:null;
+  if(organizer&&!owner) fail('Logg inn med en bekreftet e-postadresse.',401);
+  const db=database();
   const reply=(data:any)=>Response.json(data,{headers:{'Cache-Control':'no-store'}});
-  if(op==='list') {const list=await db.select({id:games.id,title:games.title,classes:games.classes,createdAt:games.createdAt}).from(games);return reply({games:list});}
+  if(op==='list') {const list=await db.select({id:games.id,title:games.title,classes:games.classes,createdAt:games.createdAt}).from(games).where(eq(games.owner,owner!));return reply({games:list});}
   if(op==='create'||op==='import') {
    let title=clean(b.title)||'Klasse mot klasse', classes=Array.isArray(b.classes)?[...new Set<string>(b.classes.map(c=>clean(c,60)).filter(Boolean))]:[], questions:any[]=[];
-   if(op==='import') {const [source]=await db.select().from(games).where(eq(games.share,clean(b.share,100)));if(!source) fail('Delingslenken finnes ikke.',404);title=source.title;classes=source.classes;questions=source.questions.map(q=>({...q,id:randomUUID(),revealed:false}));}
+   if(op==='import') {const [source]=await db.select().from(games).where(eq(games.share,clean(b.share,100)));if(!source) fail('Delingslenken finnes ikke.',404);title=source.title;classes=source.classes;questions=source.questions.map(q=>({...q,id:randomUUID(),correct:q.correctable?null:q.correct,revealed:false}));}
    if(!classes.length||classes.length>40) fail('Velg minst én klasse (maks 40).');
-   const id=randomUUID();await db.insert(games).values({id,owner:'shared-organizer',title,classes,questions,state:initial(),share:randomBytes(24).toString('hex')});return reply({id});
+   const id=randomUUID();await db.insert(games).values({id,owner:owner!,title,classes,questions,state:initial(),share:randomBytes(24).toString('hex')});return reply({id});
   }
   if(typeof b.id!=='string') fail('Mangler konkurranse.');
   // Lock one competition row for every mutation. Reads use a consistent snapshot.
@@ -36,10 +43,12 @@ export default async (req:Request) => {
    const mutation=op!=='state';
    const rows=mutation?await tx.select().from(games).where(eq(games.id,b.id)).for(op==='answer'?'share':'update'):await tx.select().from(games).where(eq(games.id,b.id));
    const g=rows[0]; if(!g) fail('Konkurransen finnes ikke.',404);
+   if(organizer&&g.owner!==owner) fail('Konkurransen finnes ikke.',404);
    const [{now}]=await tx.select({now:sql<string>`clock_timestamp()`}).from(games).where(eq(games.id,g.id));const nowMs=new Date(now).getTime();
    const s={...g.state,phase:phase(g.state,nowMs)};g.state=s;
-   // Explicit views keep normal student responses redacted; administration is public.
-   const fullView=b.view==='admin'||b.view==='screen';
+   // Only organizers receive drafts, sharing links and unrevealed answers.
+   const fullView=adminView;
+   const screen=b.view==='screen';
    let allPlayers=await tx.select().from(players).where(op==='answer'?and(eq(players.gameId,g.id),eq(players.id,String(b.playerId||''))):eq(players.gameId,g.id));
    let p=allPlayers.find(p=>p.id===b.playerId&&p.secretHash===hash(String(b.secret||'')));
    if(op==='join') {
@@ -53,13 +62,13 @@ export default async (req:Request) => {
    }
    if(op==='state') {
     if(b.playerId&&!p&&!fullView) fail('Deltakeren finnes ikke lenger. Registrer deg på nytt.',401);
-    const authorized=fullView||!!p;
-    if(!authorized) return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,registrationOpen:s.registrationOpen,count:allPlayers.length}};
+    const authorized=fullView||screen||!!p;
+    if(!authorized) return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,registrationOpen:s.registrationOpen,phase:s.phase,count:allPlayers.length}};
     const current=g.questions[s.index];
     const allAnswers=p&&current?await tx.select().from(answers).where(and(eq(answers.playerId,p.id),eq(answers.questionId,current.id))):[];
     const ranks=s.rankings||rankings(g,allPlayers,[]);
     const topQuestion=current?.revealed?s.topQuestion||[]:[];
-    return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,state:fullView?s:{phase:s.phase,index:s.index,deadline:s.deadline,registrationOpen:s.registrationOpen,music:s.music,version:s.version},questions:g.questions.map((q,i)=>fullView? q: i===s.index?{...q,correct:q.revealed?q.correct:null}:{id:q.id}),...(fullView?{share:g.share}:{}),count:allPlayers.length},player:p?{id:p.id,name:p.name,className:p.className}:null,answer:p?allAnswers.find(a=>a.playerId===p.id&&a.questionId===current?.id):null,players:fullView?allPlayers.map(({secretHash,...p})=>p):undefined,rankings:['results','finished','revealed'].includes(s.phase)||fullView?ranks:undefined,topQuestion};
+    return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,state:fullView?s:{phase:s.phase,index:s.index,deadline:s.deadline,registrationOpen:s.registrationOpen,music:screen?s.music:undefined,version:s.version},questions:g.questions.map((q,i)=>fullView? q: i===s.index?{...q,correct:q.revealed?q.correct:null}:{id:q.id}),...(fullView?{share:g.share}:{}),count:allPlayers.length},player:p?{id:p.id,name:p.name,className:p.className}:null,answer:p?allAnswers.find(a=>a.playerId===p.id&&a.questionId===current?.id):null,players:fullView?allPlayers.map(({secretHash,...p})=>p):undefined,rankings:['results','finished','revealed'].includes(s.phase)||fullView?ranks:undefined,topQuestion};
    }
    const q=g.questions[s.index];
    if(op==='answer') {
@@ -79,7 +88,7 @@ export default async (req:Request) => {
     await tx.delete(answers).where(eq(answers.gameId,g.id));
     if(op==='reuse') await tx.delete(players).where(eq(players.gameId,g.id));
     else await tx.update(players).set({eligibleFrom:0}).where(eq(players.gameId,g.id));
-    g.state={...initial(s.music),version:s.version+1};g.questions=g.questions.map(q=>({...q,revealed:false}));
+    g.state={...initial(s.music),version:s.version+1};g.questions=g.questions.map(q=>({...q,correct:q.correctable?null:q.correct,revealed:false}));
    } else if(op==='draft') {
     if(s.index>=0) fail('Konkurransen er startet.');
     if(b.draft!==null && (typeof b.draft!=='object'||JSON.stringify(b.draft).length>10000)) fail('Ugyldig utkast.');
@@ -108,9 +117,11 @@ export default async (req:Request) => {
    } else if(op==='reopen') {
     if(!['countdown','locked'].includes(s.phase)) fail('Svar kan bare gjenåpnes før fasit vises.');s.phase='active';s.deadline=null;
    } else if(op==='reveal') {
-    if(s.phase!=='locked'&&!(s.phase==='results'&&q&&!q.revealed&&s.deadline&&nowMs>=s.deadline))fail('Vent til nedtellingen er ferdig.');
+    const correcting=q?.revealed&&q.correctable&&['revealed','results'].includes(s.phase);
+    if(!q||(!correcting&&s.phase!=='locked'&&!(s.phase==='results'&&q&&!q.revealed&&s.deadline&&nowMs>=s.deadline)))fail('Vent til nedtellingen er ferdig.');
     const correct=b.correct===''||b.correct==null?q.correct:Number(b.correct);
     if(correct===null||!Number.isFinite(correct)||correct<q.min||correct>q.max)fail('Legg inn en fasit innenfor intervallet.');
+    q.correctable=q.correctable??q.correct===null;
     q.correct=correct;q.revealed=true;s.phase='revealed';
     const currentAnswers=await tx.select().from(answers).where(and(eq(answers.gameId,g.id),eq(answers.questionId,q.id)));
     if(currentAnswers.length) await tx.update(answers).set({points:sql`case ${sql.join(currentAnswers.map(a=>sql`when ${answers.playerId} = ${a.playerId} then ${score(a.value,correct,q.min,q.max)}::double precision`),sql` `)} else 0 end`}).where(and(eq(answers.gameId,g.id),eq(answers.questionId,q.id)));
