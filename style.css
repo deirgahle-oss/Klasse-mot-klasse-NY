@@ -111,3 +111,21 @@
 #imagePreview[hidden] {
   display: none;
 }
+
+.video-field {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.stage-video {
+  margin: 12px auto;
+}
+
+.stage-video video {
+  display: block;
+  width: min(100%, 800px);
+  max-height: 46svh;
+  margin: 6px auto 0;
+  background: #111;
+  border-radius: 12px;
+}

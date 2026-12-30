@@ -1,3 +1,5 @@
+import { getStore } from '@netlify/blobs';
+import { VIDEO_PATH } from '../../lib/video.mjs';
 import type { Context } from '@netlify/functions';
 import { confirmedOrganizerId } from '../../lib/organizer-auth.mjs';
 import { readGameRequest } from '../../lib/game-request.mjs';
@@ -11,7 +13,7 @@ function hash(s:string) {return createHash('sha256').update(s).digest('hex');}
 function clean(s:any,max=120) {return typeof s==='string'?s.trim().slice(0,max):'';}
 function initial(music='') {return {phase:'waiting',index:-1,deadline:null,registrationOpen:true,music,version:0};}
 function question(b:any,id= randomUUID()) {
- const q={id,text:clean(b.text,2000),author:clean(b.author),min:Number(b.min),max:Number(b.max),step:Number(b.step),unit:clean(b.unit),customUnit:clean(b.customUnit,30),correct:b.correct===''||b.correct==null?null:Number(b.correct),image:clean(b.image,300),revealed:false};
+ const q={id,text:clean(b.text,2000),author:clean(b.author),min:Number(b.min),max:Number(b.max),step:Number(b.step),unit:clean(b.unit),customUnit:clean(b.customUnit,30),correct:b.correct===''||b.correct==null?null:Number(b.correct),image:clean(b.image,300),introVideo:clean(b.introVideo),taskVideo:clean(b.taskVideo),revealed:false};
  if(!q.text||![q.min,q.max,q.step].every(Number.isFinite)||q.max<=q.min||q.step<=0||q.step>q.max-q.min) fail('Sjekk oppgavetekst, minimum, maksimum og steg.');
  if(!['tid','cm','meter','liter','antall','egendefinert'].includes(q.unit)) fail('Velg en gyldig enhet.');
  if(q.unit==='tid'&&![q.min,q.max,q.step].every(Number.isInteger)) fail('Tid og steg oppgis i hele sekunder.');
@@ -65,10 +67,21 @@ export default async (req:Request, context:Context) => {
     const authorized=fullView||screen||!!p;
     if(!authorized) return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,registrationOpen:s.registrationOpen,phase:s.phase,count:allPlayers.length}};
     const current=g.questions[s.index];
+    const publicQuestions=g.questions.map((q,i)=>{
+     if(fullView) return q;
+     if(i!==s.index) return {id:q.id};
+     const {introVideo,taskVideo,...visible}=q;
+     return {
+      ...visible,
+      correct:q.revealed?q.correct:null,
+      introVideo:screen&&s.phase==='active'?introVideo:undefined,
+      taskVideo:screen&&s.phase==='locked'?taskVideo:undefined,
+     };
+    });
     const allAnswers=p&&current?await tx.select().from(answers).where(and(eq(answers.playerId,p.id),eq(answers.questionId,current.id))):[];
     const ranks=s.rankings||rankings(g,allPlayers,[]);
     const topQuestion=current?.revealed?s.topQuestion||[]:[];
-    return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,state:fullView?s:{phase:s.phase,index:s.index,deadline:s.deadline,registrationOpen:s.registrationOpen,music:screen?s.music:undefined,version:s.version},questions:g.questions.map((q,i)=>fullView? q: i===s.index?{...q,correct:q.revealed?q.correct:null}:{id:q.id}),...(fullView?{share:g.share}:{}),count:allPlayers.length},player:p?{id:p.id,name:p.name,className:p.className}:null,answer:p?allAnswers.find(a=>a.playerId===p.id&&a.questionId===current?.id):null,players:fullView?allPlayers.map(({secretHash,...p})=>p):undefined,rankings:['results','finished','revealed'].includes(s.phase)||fullView?ranks:undefined,topQuestion};
+    return {serverNow:nowMs,game:{id:g.id,title:g.title,classes:g.classes,state:fullView?s:{phase:s.phase,index:s.index,deadline:s.deadline,registrationOpen:s.registrationOpen,music:screen?s.music:undefined,version:s.version},questions:publicQuestions,...(fullView?{share:g.share}:{}),count:allPlayers.length},player:p?{id:p.id,name:p.name,className:p.className}:null,answer:p?allAnswers.find(a=>a.playerId===p.id&&a.questionId===current?.id):null,players:fullView?allPlayers.map(({secretHash,...p})=>p):undefined,rankings:['results','finished','revealed'].includes(s.phase)||fullView?ranks:undefined,topQuestion};
    }
    const q=g.questions[s.index];
    if(op==='answer') {
@@ -98,7 +111,21 @@ export default async (req:Request, context:Context) => {
     if(b.music!==undefined) {if(b.music&&!/^\/api\/media\/[a-f0-9-]+\.mp3$/.test(b.music)) fail('Ugyldig lydfil.');s.music=b.music;}
    } else if(op==='question'||op==='removeQuestion'||op==='move') {
     if(s.index>=0) fail('Restart konkurransen før du endrer oppgavene.');
-    if(op==='question') {const updated=question(b.question,b.question.id||randomUUID());if(updated.author!=='arrangør'&&!g.classes.includes(updated.author)) fail('Velg oppgaveklasse.');const i=g.questions.findIndex(q=>q.id===updated.id);if(i<0) g.questions.push(updated);else g.questions[i]=updated;}
+    if(op==='question') {
+     const updated=question(b.question,b.question.id||randomUUID());
+     if(updated.author!=='arrangør'&&!g.classes.includes(updated.author)) fail('Velg oppgaveklasse.');
+     const i=g.questions.findIndex(q=>q.id===updated.id);
+     for(const field of ['introVideo','taskVideo'] as const) {
+      const url=updated[field];
+      if(!url||url===g.questions[i]?.[field]) continue;
+      const match=url.match(VIDEO_PATH);
+      if(!match) fail('Ugyldig videofil.');
+      const video=await getStore({name:'competition-video',consistency:'strong'}).get(`${match[1]}/complete`,{type:'json'});
+      if(video?.owner!==owner) fail('Videoen er ikke tilgjengelig.');
+     }
+     if(i<0) g.questions.push(updated);
+     else g.questions[i]=updated;
+    }
     else {const i=g.questions.findIndex(q=>q.id===b.questionId);if(i<0) fail('Fant ikke oppgaven.');if(op==='removeQuestion')g.questions.splice(i,1);else {const j=i+(b.direction===-1?-1:1);if(j>=0&&j<g.questions.length)[g.questions[i],g.questions[j]]=[g.questions[j],g.questions[i]];}}
    } else if(op==='editPlayer'||op==='deletePlayer') {
     const target=allPlayers.find(p=>p.id===b.targetId);if(!target)fail('Fant ikke deltakeren.');

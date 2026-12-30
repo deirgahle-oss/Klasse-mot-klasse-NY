@@ -177,3 +177,46 @@ test('storskjerm fader musikken inn og ut',async({page})=>{
  await expect.poll(()=>page.evaluate(()=>window.testAudioPaused)).toBe(true);
  expect(await page.evaluate(()=>window.testAudio.volume)).toBe(0);
 });
+
+test('arrangør laster opp video i deler og lagrer den på oppgaven', async ({page}) => {
+ const d=fixture();
+ const {writes}=await prepare(page,d,{admin:true});
+ const uploads=[];
+ const id='aabbccdd-1234-1234-1234-123456789abc';
+ await page.route('**/api/video**',async route=>{
+  const req=route.request();
+  const url=new URL(req.url());
+  if(!url.searchParams.has('id')) return route.fulfill({json:{id}});
+  if(req.method()==='PUT'){
+   uploads.push(req.postDataBuffer().length);
+   return route.fulfill({status:uploads.length===1?503:204});
+  }
+  return route.fulfill({json:{url:'/api/video?id='+id}});
+ });
+ await page.goto('/admin.html?game='+gameId);
+ await page.locator('#editor summary').click();
+ await page.getByLabel('Oppgavetekst').fill('En ny oppgave');
+ await page.getByLabel('Introvideo').setInputFiles({
+  name:'intro.mp4',mimeType:'video/mp4',buffer:Buffer.alloc(2*1024*1024+11),
+ });
+ await expect(page.getByText('Video lagt til.')).toBeVisible();
+ expect(uploads).toEqual([2*1024*1024,2*1024*1024,11]);
+ await page.getByRole('button',{name:'Legg til oppgave'}).click();
+ await expect.poll(()=>writes.find(w=>w.op==='question')?.question.introVideo).toBe('/api/video?id='+id);
+});
+
+test('storskjermen bytter fra intro til gjennomføring når svarene låses', async ({page}) => {
+ const d=fixture();
+ d.game.state={...d.game.state,phase:'active',index:0};
+ d.game.questions[0].introVideo='/api/video/intro';
+ d.game.questions[0].taskVideo='/api/video/task';
+ await page.route('**/api/game',route=>route.fulfill({json:d}));
+ await page.goto('/storskjerm.html?game='+gameId);
+ await expect(page.locator('video')).toHaveAttribute('aria-label','Introvideo');
+ d.game.state.phase='locked';
+ await expect(page.locator('video')).toHaveAttribute('aria-label','Gjennomføringsvideo');
+ d.game.state.phase='revealed';
+ await expect(page.locator('video')).toHaveCount(0);
+ await page.goto('/?game='+gameId);
+ await expect(page.locator('video')).toHaveCount(0);
+});
